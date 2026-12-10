@@ -11,6 +11,7 @@ except ImportError:
 
 _CST = ZoneInfo('Asia/Shanghai')
 
+from bot.spreadsheet_sync import SpreadsheetSyncService
 from bot.feishu_client import FeishuClient
 from database.db import Database
 from database.models import Todo
@@ -21,118 +22,16 @@ logger = logging.getLogger(__name__)
 class ReminderService:
     """提醒服务"""
 
-    def __init__(self, feishu_client: FeishuClient, database: Database):
+    def __init__(self, feishu_client: FeishuClient, database: Database,
+                 spreadsheet_sync=None):
         self.feishu_client = feishu_client
         self.database = database
-
-    def _get_completed_from_spreadsheet(self, chat_id: str) -> set:
-        """从表格读取已手动标记为'已完成'的任务ID集合"""
-        try:
-            import requests
-
-            config = self.database.get_reminder_config(chat_id)
-            if not config.spreadsheet_token or not config.spreadsheet_sheet_id:
-                return set()
-
-            token = self.feishu_client._get_tenant_access_token()
-            if not token:
-                return set()
-
-            headers = {"Authorization": f"Bearer {token}"}
-            read_range = f"{config.spreadsheet_sheet_id}!A2:F2000"
-            resp = requests.get(
-                f"https://open.feishu.cn/open-apis/sheets/v2/spreadsheets"
-                f"/{config.spreadsheet_token}/values/{read_range}",
-                headers=headers
-            )
-            data = resp.json()
-            completed_ids = set()
-            if data.get("code") == 0:
-                rows = data.get("data", {}).get("valueRange", {}).get("values", []) or []
-                for row in rows:
-                    if row and len(row) >= 6 and row[0]:
-                        try:
-                            task_id = int(str(row[0]))
-                            status = str(row[5]) if row[5] else ""
-                            if "已完成" in status:
-                                completed_ids.add(task_id)
-                        except (ValueError, TypeError):
-                            pass
-            return completed_ids
-        except Exception as e:
-            logger.warning(f"Failed to read spreadsheet status for chat {chat_id}: {e}")
-            return set()
-
-    def _sync_completions_from_spreadsheet(self, chat_id: str):
-        """将表格中手动标记为'已完成'的任务同步回数据库"""
-        try:
-            completed_in_sheet = self._get_completed_from_spreadsheet(chat_id)
-            if not completed_in_sheet:
-                return
-            for task_id in completed_in_sheet:
-                todo = self.database.get_todo_by_id(task_id)
-                if todo and not todo.completed:
-                    self.database.complete_todo(task_id)
-                    logger.info(f"Synced completion from spreadsheet: todo {task_id} in chat {chat_id}")
-        except Exception as e:
-            logger.warning(f"Failed to sync completions from spreadsheet for chat {chat_id}: {e}")
+        self.spreadsheet_sync = spreadsheet_sync or SpreadsheetSyncService(feishu_client, database)
 
     def _get_todos_for_reminder(self, chat_id: str) -> List[Todo]:
-        """获取用于提醒的任务列表，若群组有关联表格则优先从表格读取最新状态"""
-        try:
-            config = self.database.get_reminder_config(chat_id)
-            if config.spreadsheet_token and config.spreadsheet_sheet_id:
-                todos = self._read_active_todos_from_spreadsheet(chat_id, config)
-                if todos is not None:
-                    return todos
-        except Exception as e:
-            logger.warning(f"Fallback to DB for {chat_id}: {e}")
+        """先落库表格最新状态；失败时不按旧数据发送提醒。"""
+        self.spreadsheet_sync.sync_chat(chat_id)
         return self.database.get_todos_by_chat(chat_id, include_completed=False)
-
-    def _read_active_todos_from_spreadsheet(self, chat_id: str, config) -> Optional[List[Todo]]:
-        """从表格读取活跃任务（状态不为'已完成'），以表格数据覆盖DB数据后返回 Todo 列表"""
-        rows = self.feishu_client.read_spreadsheet_todos(
-            config.spreadsheet_token, config.spreadsheet_sheet_id
-        )
-        if rows is None:
-            return None
-
-        # 构建姓名→open_id映射，处理表格中手动修改负责人的情况
-        name_to_id = self.database.get_name_to_open_id_map(chat_id)
-
-        result = []
-        for row in rows:
-            if '已完成' in row.get('status', ''):
-                continue
-            task_id = row['task_id']
-            db_todo = self.database.get_todo_by_id(task_id)
-            if not db_todo:
-                continue  # 表格里有但DB没有，跳过
-
-            assignee_name = row.get('assignee_name') or db_todo.assignee_name
-            assignee_id = db_todo.assignee_id
-            # 表格里负责人名字变了，尝试从名字映射中找到新的open_id
-            if assignee_name and assignee_name != db_todo.assignee_name:
-                new_id = name_to_id.get(assignee_name)
-                if new_id:
-                    assignee_id = new_id
-
-            deadline = row.get('deadline') or db_todo.deadline
-
-            result.append(Todo(
-                id=task_id,
-                chat_id=db_todo.chat_id,
-                user_id=db_todo.user_id,
-                user_name=db_todo.user_name,
-                content=row.get('content') or db_todo.content,
-                deadline=deadline,
-                created_at=db_todo.created_at,
-                reminded_daily=db_todo.reminded_daily,
-                completed=False,
-                assignee_id=assignee_id,
-                assignee_name=assignee_name,
-            ))
-        return result
 
     def send_weekly_reminder(self):
         """
@@ -153,6 +52,8 @@ class ReminderService:
             sent_count = 0
             for chat_id in chat_ids:
                 config = self.database.get_reminder_config(chat_id)
+                if not config.enabled:
+                    continue
                 # 精确匹配日期、小时，分钟误差在 ±15 分钟以内即触发
                 if (config.weekly_day == current_weekday
                         and config.weekly_hour == current_hour
@@ -176,7 +77,7 @@ class ReminderService:
                 return
 
             # 按日期分类
-            today = date.today()
+            today = datetime.now(_CST).date()
             overdue = []    # 已逾期
             urgent = []     # 今日到期
             this_week = []  # 本周到期
@@ -231,17 +132,21 @@ class ReminderService:
                                        this_week: List[Todo],
                                        later: List[Todo]) -> str:
         """构建每周提醒消息"""
-        lines = [f"📋 本周待办提醒\n", f"本周有 {total} 个待办事项：\n"]
+        lines = [f"📋 本周待办提醒\n", f"当前有 {total} 个未完成待办事项：\n"]
+        display_number = 0
 
         def _fmt(todo: Todo) -> str:
+            nonlocal display_number
+            display_number += 1
             assignee = f" 👤{todo.assignee_name}" if todo.assignee_name else ""
             deadline = f" - 截止：{todo.deadline}" if todo.deadline else ""
-            return f"• [{todo.id}] 【{todo.user_name}】{todo.content}{assignee}{deadline}"
+            return (f"{display_number}. [任务ID:{todo.id}] 【{todo.user_name}】"
+                    f"{todo.content}{assignee}{deadline}")
 
         if overdue:
             lines.append("🔴 已逾期：")
             for todo in overdue:
-                today = date.today()
+                today = datetime.now(_CST).date()
                 days_ago = (today - datetime.strptime(todo.deadline[:10], '%Y-%m-%d').date()).days
                 lines.append(f"{_fmt(todo)} (逾期{days_ago}天)")
             lines.append("")
@@ -273,7 +178,7 @@ class ReminderService:
         try:
             logger.info("Starting daily deadline reminder task")
 
-            today = date.today()
+            today = datetime.now(_CST).date()
             today_str = today.strftime('%Y-%m-%d')
 
             chat_ids = self.database.get_all_active_chats()
@@ -283,8 +188,14 @@ class ReminderService:
                 return
 
             for chat_id in chat_ids:
-                # 优先从表格读取最新截止时间和状态
-                todos = self._get_todos_for_reminder(chat_id)
+                if not self.database.get_reminder_config(chat_id).enabled:
+                    continue
+                try:
+                    # 单群同步失败只跳过该群，不阻止其他群提醒。
+                    todos = self._get_todos_for_reminder(chat_id)
+                except Exception:
+                    logger.exception('Skipping deadline reminder: sync failed for %s', chat_id)
+                    continue
                 due_today = [
                     t for t in todos
                     if t.deadline and t.deadline[:10] == today_str and not t.reminded_daily
@@ -305,9 +216,9 @@ class ReminderService:
                 "以下待办今天到期：\n"
             ]
 
-            for todo in todos:
+            for number, todo in enumerate(todos, 1):
                 assignee = f" 👤{todo.assignee_name}" if todo.assignee_name else ""
-                lines.append(f"• [{todo.id}] 【{todo.user_name}】{todo.content}{assignee}")
+                lines.append(f"{number}. [任务ID:{todo.id}] 【{todo.user_name}】{todo.content}{assignee}")
 
             lines.append("\n请尽快完成！回复 @机器人 完成 <任务ID> 可标记完成")
 
@@ -326,11 +237,14 @@ class ReminderService:
 
             # @负责人，无负责人则@所有人
             if at_ids:
-                self.feishu_client.send_text_message_with_at_users(chat_id, message, at_ids)
+                sent = self.feishu_client.send_text_message_with_at_users(chat_id, message, at_ids)
             else:
-                self.feishu_client.send_text_message(chat_id, message, at_all=True)
+                sent = self.feishu_client.send_text_message(chat_id, message, at_all=True)
+            if not sent:
+                logger.warning('Deadline reminder delivery failed for %s', chat_id)
+                return
 
-            # 标记为已提醒
+            # 仅发送成功后标记为已提醒
             for todo in todos:
                 self.database.mark_reminded(todo.id)
 
@@ -344,12 +258,17 @@ class ReminderService:
         try:
             logger.info("Checking for overdue todos")
 
-            today = date.today()
+            today = datetime.now(_CST).date()
             chat_ids = self.database.get_all_active_chats()
 
             for chat_id in chat_ids:
-                # 优先从表格读取最新截止时间和状态
-                todos = self._get_todos_for_reminder(chat_id)
+                if not self.database.get_reminder_config(chat_id).enabled:
+                    continue
+                try:
+                    todos = self._get_todos_for_reminder(chat_id)
+                except Exception:
+                    logger.exception('Skipping overdue reminder: sync failed for %s', chat_id)
+                    continue
                 overdue = [
                     t for t in todos
                     if t.deadline and
@@ -360,11 +279,11 @@ class ReminderService:
                     continue
 
                 lines = ["⚠️ 逾期待办提醒\n以下任务已超过截止日期：\n"]
-                for todo in overdue:
+                for number, todo in enumerate(overdue, 1):
                     days_ago = (today - datetime.strptime(todo.deadline[:10], '%Y-%m-%d').date()).days
                     assignee = f" 👤{todo.assignee_name}" if todo.assignee_name else ""
                     lines.append(
-                        f"• [{todo.id}] 【{todo.user_name}】{todo.content}{assignee}"
+                        f"{number}. [任务ID:{todo.id}] 【{todo.user_name}】{todo.content}{assignee}"
                         f" - 截止：{todo.deadline}（逾期{days_ago}天）"
                     )
 

@@ -9,6 +9,8 @@ from datetime import datetime, date
 
 from .todo_parser import TodoParser, CommandParser, ReminderConfigParser
 from .feishu_client import FeishuClient
+from .spreadsheet_sync import SpreadsheetSyncService
+from .sync_guard import sync_before_command
 from database.db import Database
 from database.models import Todo, ReminderConfig
 
@@ -18,9 +20,11 @@ logger = logging.getLogger(__name__)
 class MessageHandler:
     """消息处理器"""
 
-    def __init__(self, feishu_client: FeishuClient, database: Database):
+    def __init__(self, feishu_client: FeishuClient, database: Database,
+                 spreadsheet_sync=None):
         self.feishu_client = feishu_client
         self.database = database
+        self.spreadsheet_sync = spreadsheet_sync or SpreadsheetSyncService(feishu_client, database)
         self.todo_parser = TodoParser()
         self.command_parser = CommandParser()
         self.config_parser = ReminderConfigParser()
@@ -169,6 +173,7 @@ class MessageHandler:
             logger.error(f"Error handling message: {e}", exc_info=True)
             return False
 
+    @sync_before_command
     def handle_todo_message(self, chat_id: str, user_id: str,
                             user_name: str, text: str,
                             non_bot_mentions: list = None) -> bool:
@@ -316,6 +321,7 @@ class MessageHandler:
             logger.error(f"Error handling command: {e}", exc_info=True)
             return False
 
+    @sync_before_command
     def handle_list_command(self, chat_id: str) -> bool:
         """处理查看待办命令"""
         try:
@@ -352,10 +358,15 @@ class MessageHandler:
             # 构建消息
             lines = [f"📋 待办事项列表（共{len(todos)}项）\n"]
 
+            display_number = 0
+
             def _fmt(todo: Todo) -> str:
+                nonlocal display_number
+                display_number += 1
                 assignee = f" 👤{todo.assignee_name}" if todo.assignee_name else ""
                 deadline = f" - 截止：{todo.deadline}" if todo.deadline else ""
-                return f"• [{todo.id}] 【{todo.user_name}】{todo.content}{assignee}{deadline}"
+                return (f"{display_number}. [任务ID:{todo.id}] 【{todo.user_name}】"
+                        f"{todo.content}{assignee}{deadline}")
 
             if overdue:
                 lines.append("🔴 已逾期：")
@@ -381,6 +392,7 @@ class MessageHandler:
                 for todo in later:
                     lines.append(_fmt(todo))
 
+            lines.append("\n前面的序号仅用于展示，操作任务请使用 [任务ID]。")
             reply = "\n".join(lines)
             self.feishu_client.send_text_message(chat_id, reply)
             return True
@@ -389,6 +401,7 @@ class MessageHandler:
             logger.error(f"Error handling list command: {e}", exc_info=True)
             return False
 
+    @sync_before_command
     def handle_complete_command(self, chat_id: str, user_id: str, text: str) -> bool:
         """处理完成待办命令"""
         try:
@@ -415,8 +428,8 @@ class MessageHandler:
                 return True
 
             # 标记完成
-            if self.database.complete_todo(todo_id):
-                self._update_todo_status_in_spreadsheet(chat_id, todo_id, "已完成")
+            if (self._update_todo_status_in_spreadsheet(chat_id, todo_id, "完成")
+                    and self.database.complete_todo(todo_id)):
                 reply = f"✅ 任务 {todo_id} 已完成\n\n{todo.content}"
                 self.feishu_client.send_text_message(chat_id, reply)
             else:
@@ -429,6 +442,7 @@ class MessageHandler:
             logger.error(f"Error handling complete command: {e}", exc_info=True)
             return False
 
+    @sync_before_command
     def handle_delete_command(self, chat_id: str, user_id: str, text: str) -> bool:
         """处理删除待办命令"""
         try:
@@ -461,8 +475,8 @@ class MessageHandler:
                 return True
 
             # 删除待办
-            if self.database.delete_todo(todo_id):
-                self._update_todo_status_in_spreadsheet(chat_id, todo_id, "已删除")
+            if (self._update_todo_status_in_spreadsheet(chat_id, todo_id, "已删除")
+                    and self.database.delete_todo(todo_id)):
                 reply = f"✅ 任务 {todo_id} 已删除"
                 self.feishu_client.send_text_message(chat_id, reply)
             else:
@@ -475,6 +489,7 @@ class MessageHandler:
             logger.error(f"Error handling delete command: {e}", exc_info=True)
             return False
 
+    @sync_before_command
     def handle_edit_command(self, chat_id: str, user_id: str, text: str) -> bool:
         """处理编辑待办内容命令：@机器人 编辑 <ID> 新内容"""
         try:
@@ -498,8 +513,8 @@ class MessageHandler:
                 self.feishu_client.send_text_message(chat_id, "❌ 只有创建者可以编辑任务")
                 return True
 
-            if self.database.update_todo_content(todo_id, new_content):
-                self._update_todo_content_in_spreadsheet(chat_id, todo_id, new_content)
+            if (self._update_todo_content_in_spreadsheet(chat_id, todo_id, new_content)
+                    and self.database.update_todo_content(todo_id, new_content)):
                 reply = f"✅ 任务 {todo_id} 内容已更新\n\n新内容：{new_content}"
                 self.feishu_client.send_text_message(chat_id, reply)
             else:
@@ -511,6 +526,7 @@ class MessageHandler:
             logger.error(f"Error handling edit command: {e}", exc_info=True)
             return False
 
+    @sync_before_command
     def handle_deadline_command(self, chat_id: str, user_id: str, text: str) -> bool:
         """处理修改截止时间命令：@机器人 截止 <ID> 新日期"""
         try:
@@ -540,8 +556,8 @@ class MessageHandler:
                 self.feishu_client.send_text_message(chat_id, f"❌ 无法识别日期：{date_text}\n支持格式：明天、下周五、3月25日、2026-06-30 等")
                 return True
 
-            if self.database.update_todo_deadline(todo_id, new_deadline):
-                self._update_todo_deadline_in_spreadsheet(chat_id, todo_id, new_deadline)
+            if (self._update_todo_deadline_in_spreadsheet(chat_id, todo_id, new_deadline)
+                    and self.database.update_todo_deadline(todo_id, new_deadline)):
                 reply = f"✅ 任务 {todo_id} 截止时间已更新\n\n新截止时间：{new_deadline}"
                 self.feishu_client.send_text_message(chat_id, reply)
             else:
@@ -553,6 +569,7 @@ class MessageHandler:
             logger.error(f"Error handling deadline command: {e}", exc_info=True)
             return False
 
+    @sync_before_command
     def handle_stats_command(self, chat_id: str) -> bool:
         """处理统计命令"""
         try:
@@ -567,13 +584,11 @@ class MessageHandler:
             active = stats['active']
             overdue = stats['overdue']
             due_today = stats['due_today']
-            rate = int(completed / total * 100) if total > 0 else 0
-
             lines = [
                 "📊 待办统计\n",
-                f"累计创建：{total} 个任务",
-                f"✅ 已完成：{completed} 个（完成率 {rate}%）",
+                f"当前待办：{active} 个（仅统计未完成）",
                 f"📋 未完成：{active} 个",
+                f"✅ 已完成：{completed} 个（历史记录，不计入当前待办）",
             ]
             if overdue:
                 lines.append(f"🔴 已逾期：{overdue} 个")
@@ -582,12 +597,11 @@ class MessageHandler:
 
             creators = stats.get('creators', [])
             if creators:
-                lines.append("\n👤 创建者排行（Top 5）：")
+                lines.append("\n👤 未完成待办创建者排行（Top 5）：")
                 for c in creators:
                     name = c.get('user_name') or '未知'
                     ctotal = c.get('total', 0)
-                    cdone = c.get('done', 0)
-                    lines.append(f"  • {name}：{ctotal} 个（已完成 {cdone} 个）")
+                    lines.append(f"  • {name}：{ctotal} 个未完成待办")
 
             self.feishu_client.send_text_message(chat_id, "\n".join(lines))
             return True
@@ -629,6 +643,7 @@ class MessageHandler:
             logger.error(f"Error handling set reminder command: {e}", exc_info=True)
             return False
 
+    @sync_before_command
     def handle_table_command(self, chat_id: str, user_id: str = None) -> bool:
         """处理生成表格命令"""
         try:
@@ -647,12 +662,17 @@ class MessageHandler:
                         config = self.database.get_reminder_config(chat_id)
                         logger.info(f"Repaired sheet_id for chat {chat_id}: {repaired_id}")
 
-                # 尝试同步数据（失败不影响返回 URL）
-                self._sync_spreadsheet(chat_id)
+                # 命令入口已从表格同步到数据库，不再用旧数据库重写表格。
+                dropdown_ready = self.feishu_client.set_status_dropdown(
+                    config.spreadsheet_token, config.spreadsheet_sheet_id
+                )
+                dropdown_note = ('状态选项：完成 / 进行中；完成项不计入当前待办。'
+                                 if dropdown_ready else '⚠️ 状态下拉设置失败，请检查表格编辑权限后重试。')
 
                 reply = (
                     f"📊 待办表格（已同步最新数据）\n\n"
                     f"🔗 {config.spreadsheet_url}\n\n"
+                    f"{dropdown_note}\n\n"
                     f"字段：任务ID / 内容 / 负责人 / 创建时间 / 截止时间 / 状态 / 备注\n\n"
                     f"⚠️ 如无编辑权限，请手动开启：\n"
                     f"打开表格 → 右上角「···」→「分享」→「邀请协作者」→ 搜索群成员添加（可编辑）"
@@ -667,9 +687,14 @@ class MessageHandler:
             if result:
                 sheet_url, sheet_token, sheet_id = result
                 self.database.save_spreadsheet_info(chat_id, sheet_token, sheet_url, sheet_id)
+                self.database.mark_spreadsheet_synced(chat_id, [todo.id for todo in todos])
+                dropdown_ready = self.feishu_client.set_status_dropdown(sheet_token, sheet_id)
+                dropdown_note = ('状态选项：完成 / 进行中；完成项不计入当前待办。'
+                                 if dropdown_ready else '⚠️ 状态下拉设置失败，请检查表格编辑权限后重试。')
                 reply = (
                     f"📊 待办表格已生成\n\n"
                     f"🔗 {sheet_url}\n\n"
+                    f"{dropdown_note}\n\n"
                     f"字段：任务ID / 内容 / 负责人 / 创建时间 / 截止时间 / 状态 / 备注\n\n"
                     f"⚠️ 首次使用需手动开启编辑权限：\n"
                     f"打开表格 → 右上角「···」→「分享」→「邀请协作者」→ 搜索群成员添加（可编辑）\n"
@@ -736,33 +761,25 @@ class MessageHandler:
             logger.error(f"Error handling help command: {e}", exc_info=True)
             return False
 
-    def _update_todo_content_in_spreadsheet(self, chat_id: str, todo_id: int, new_content: str) -> None:
-        """更新表格中指定任务的内容列（B列）"""
-        try:
-            config = self.database.get_reminder_config(chat_id)
-            if not config.spreadsheet_token or not config.spreadsheet_sheet_id:
-                return
-            if config.spreadsheet_sheet_id == "Sheet1":
-                return  # sheet_id 无效，跳过，不清除绑定
-            self.feishu_client.update_todo_content_row(
-                config.spreadsheet_token, config.spreadsheet_sheet_id, todo_id, new_content
-            )
-        except Exception as e:
-            logger.error(f"Error updating todo content in spreadsheet: {e}", exc_info=True)
+    def _update_todo_content_in_spreadsheet(self, chat_id: str, todo_id: int, new_content: str) -> bool:
+        return self._write_todo_cell(chat_id, todo_id, 'content', new_content)
 
-    def _update_todo_deadline_in_spreadsheet(self, chat_id: str, todo_id: int, new_deadline: str) -> None:
-        """更新表格中指定任务的截止时间列（E列）"""
+    def _update_todo_deadline_in_spreadsheet(self, chat_id: str, todo_id: int, new_deadline: str) -> bool:
+        return self._write_todo_cell(chat_id, todo_id, 'deadline', new_deadline)
+
+    def _write_todo_cell(self, chat_id: str, todo_id: int, field: str, value: str) -> bool:
+        """表格写入成功后才能提交本地修改，否则下次同步会悄悄撤销修改。"""
+        config = self.database.get_reminder_config(chat_id)
+        if not config.spreadsheet_token:
+            return True
+        if not config.spreadsheet_sheet_id or config.spreadsheet_sheet_id == 'Sheet1':
+            return False
         try:
-            config = self.database.get_reminder_config(chat_id)
-            if not config.spreadsheet_token or not config.spreadsheet_sheet_id:
-                return
-            if config.spreadsheet_sheet_id == "Sheet1":
-                return  # sheet_id 无效，跳过，不清除绑定
-            self.feishu_client.update_todo_deadline_row(
-                config.spreadsheet_token, config.spreadsheet_sheet_id, todo_id, new_deadline
-            )
-        except Exception as e:
-            logger.error(f"Error updating todo deadline in spreadsheet: {e}", exc_info=True)
+            method = getattr(self.feishu_client, f'update_todo_{field}_row')
+            return bool(method(config.spreadsheet_token, config.spreadsheet_sheet_id, todo_id, value))
+        except Exception:
+            logger.exception('Failed to write spreadsheet cell for todo %s', todo_id)
+            return False
 
     def _append_todo_to_spreadsheet(self, chat_id: str, todo_id: int, todo) -> None:
         """追加单条新待办到表格末尾"""
@@ -772,40 +789,15 @@ class MessageHandler:
                 return
             if config.spreadsheet_sheet_id == "Sheet1":
                 return  # sheet_id 无效，跳过，不清除绑定
-            self.feishu_client.append_todo_row(
-                config.spreadsheet_token, config.spreadsheet_sheet_id, todo, todo_id
-            )
+            if self.feishu_client.append_todo_row(
+                    config.spreadsheet_token, config.spreadsheet_sheet_id, todo, todo_id):
+                self.database.mark_spreadsheet_synced(chat_id, [todo_id])
         except Exception as e:
             logger.error(f"Error appending todo to spreadsheet: {e}", exc_info=True)
 
-    def _update_todo_status_in_spreadsheet(self, chat_id: str, todo_id: int, status: str) -> None:
-        """更新表格中指定任务的状态列"""
-        try:
-            config = self.database.get_reminder_config(chat_id)
-            if not config.spreadsheet_token or not config.spreadsheet_sheet_id:
-                return
-            if config.spreadsheet_sheet_id == "Sheet1":
-                return  # sheet_id 无效，跳过，不清除绑定
-            self.feishu_client.update_todo_status_row(
-                config.spreadsheet_token, config.spreadsheet_sheet_id, todo_id, status
-            )
-        except Exception as e:
-            logger.error(f"Error updating todo status in spreadsheet: {e}", exc_info=True)
+    def _update_todo_status_in_spreadsheet(self, chat_id: str, todo_id: int, status: str) -> bool:
+        return self._write_todo_cell(chat_id, todo_id, 'status', status)
 
     def _sync_spreadsheet(self, chat_id: str):
-        """将当前群组的待办数据同步到飞书表格"""
-        try:
-            config = self.database.get_reminder_config(chat_id)
-            if not config.spreadsheet_token or not config.spreadsheet_sheet_id:
-                return
-            if config.spreadsheet_sheet_id == "Sheet1":
-                return  # sheet_id 无效，跳过，不清除绑定
-
-            todos = self.database.get_todos_by_chat(chat_id, include_completed=False)
-            self.feishu_client.update_todo_spreadsheet(
-                config.spreadsheet_token,
-                config.spreadsheet_sheet_id,
-                todos
-            )
-        except Exception as e:
-            logger.error(f"Error syncing spreadsheet for chat {chat_id}: {e}", exc_info=True)
+        """从表格更新本地状态，不反向覆盖用户编辑。"""
+        self.spreadsheet_sync.sync_chat(chat_id)

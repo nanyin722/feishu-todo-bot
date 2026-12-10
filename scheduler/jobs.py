@@ -43,6 +43,17 @@ class SchedulerManager:
             )
             logger.info("Added daily deadline reminder job: Every day at 10:00 CST")
 
+            # 表格变更自动落库；进程运行时每分钟尝试同步一次。
+            self.scheduler.add_job(
+                func=self.reminder_service.spreadsheet_sync.sync_all_chats,
+                trigger=IntervalTrigger(minutes=1),
+                id='spreadsheet_sync',
+                name='表格状态同步（每分钟）',
+                replace_existing=True,
+                coalesce=True,
+                max_instances=1
+            )
+
             # 启动调度器
             self.scheduler.start()
             logger.info("Scheduler started successfully")

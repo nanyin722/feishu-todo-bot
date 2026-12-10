@@ -3,6 +3,7 @@
 """
 import json
 import logging
+import re
 from typing import Optional, Dict, Any, List, Tuple
 
 import lark_oapi as lark
@@ -219,51 +220,80 @@ class FeishuClient:
             return None
 
     def read_spreadsheet_todos(self, spreadsheet_token: str, sheet_id: str) -> Optional[list]:
-        """读取表格中所有任务行，返回 dict 列表。
-        列顺序：A=任务ID, B=内容, C=负责人, D=创建时间, E=截止时间, F=状态
-        返回字段：task_id, content, assignee_name, deadline, status
-        """
+        """读取并校验完整工作表；None 表示失败，[] 才表示已确认的空表。"""
         try:
             import requests
             token = self._get_tenant_access_token()
             if not token:
                 return None
             headers = {"Authorization": f"Bearer {token}"}
-            read_range = f"{sheet_id}!A2:F2000"
-            resp = requests.get(
-                f"https://open.feishu.cn/open-apis/sheets/v2/spreadsheets"
-                f"/{spreadsheet_token}/values/{read_range}",
-                headers=headers
-            )
-            data = resp.json()
-            if data.get("code") != 0:
-                logger.warning(f"Failed to read spreadsheet {spreadsheet_token}: {data}")
+            base_url = ("https://open.feishu.cn/open-apis/sheets/v2/spreadsheets"
+                        f"/{spreadsheet_token}")
+            meta_resp = requests.get(f"{base_url}/metainfo", headers=headers, timeout=15)
+            meta_resp.raise_for_status()
+            metadata = meta_resp.json()
+            if metadata.get('code') != 0:
                 return None
-            rows = data.get("data", {}).get("valueRange", {}).get("values", []) or []
+            sheet = next((item for item in metadata.get('data', {}).get('sheets', [])
+                          if item.get('sheetId') == sheet_id), None)
+            if not sheet or not isinstance(sheet.get('rowCount'), int) or sheet['rowCount'] < 1:
+                logger.warning('Missing spreadsheet dimensions; refusing partial snapshot')
+                return None
+
             result = []
-            for row in rows:
-                if not row or not row[0]:
-                    continue
-                try:
-                    task_id = int(str(row[0]))
-                except (ValueError, TypeError):
-                    continue
-                content = str(row[1]) if len(row) > 1 and row[1] else ""
-                assignee_name = str(row[2]) if len(row) > 2 and row[2] else ""
-                deadline = str(row[4]) if len(row) > 4 and row[4] else ""
-                status = str(row[5]) if len(row) > 5 and row[5] else "进行中"
-                if deadline in ('未设置', ''):
-                    deadline = ''
-                result.append({
-                    'task_id': task_id,
-                    'content': content,
-                    'assignee_name': assignee_name,
-                    'deadline': deadline,
-                    'status': status,
-                })
+            seen_ids = set()
+            for start in range(1, sheet['rowCount'] + 1, 500):
+                end = min(start + 499, sheet['rowCount'])
+                resp = requests.get(
+                    f"{base_url}/values/{sheet_id}!A{start}:F{end}",
+                    headers=headers, params={'dateTimeRenderOption': 'FormattedString',
+                                             'valueRenderOption': 'ToString'},
+                    timeout=15
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                value_range = data.get('data', {}).get('valueRange')
+                if data.get('code') != 0 or not isinstance(value_range, dict):
+                    return None
+                rows = value_range.get('values', []) or []
+                if not isinstance(rows, list):
+                    return None
+                first_data_row = start
+                if start == 1:
+                    if not rows or rows[0][:6] != [
+                            '任务ID', '内容', '负责人', '创建时间', '截止时间', '状态']:
+                        logger.warning('Unexpected spreadsheet header; refusing snapshot')
+                        return None
+                    rows = rows[1:]
+                    first_data_row = 2
+                for offset, row in enumerate(rows):
+                    if not isinstance(row, list):
+                        return None
+                    if not any(cell is not None and cell != '' for cell in row):
+                        continue
+                    raw_id = str(row[0]).strip() if row else ''
+                    if not re.fullmatch(r'[1-9]\d*(?:\.0+)?', raw_id):
+                        logger.warning('Invalid task ID in spreadsheet; refusing snapshot')
+                        return None
+                    task_id = int(raw_id.split('.')[0])
+                    if task_id in seen_ids:
+                        return None
+                    seen_ids.add(task_id)
+                    padded = row + [''] * max(0, 6 - len(row))
+                    # 不将富文本/人员对象错误地转成字符串再覆盖数据库。
+                    if any(isinstance(cell, (list, dict)) for cell in padded[:6]):
+                        return None
+                    result.append({
+                        'task_id': task_id,
+                        'row_number': first_data_row + offset,
+                        'content': str(padded[1] or ''),
+                        'assignee_name': str(padded[2] or ''),
+                        'deadline': padded[4] if padded[4] is not None else '',
+                        'status': str(padded[5] or '进行中'),
+                    })
             return result
-        except Exception as e:
-            logger.warning(f"Failed to read spreadsheet todos: {e}")
+        except Exception:
+            logger.exception('Failed to read complete spreadsheet snapshot')
             return None
 
     def get_first_sheet_id(self, spreadsheet_token: str) -> Optional[str]:
@@ -276,7 +306,8 @@ class FeishuClient:
             resp = requests.get(
                 f"https://open.feishu.cn/open-apis/sheets/v2/spreadsheets"
                 f"/{spreadsheet_token}/metainfo",
-                headers={"Authorization": f"Bearer {token}"}
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=15
             )
             data = resp.json()
             if data.get("code") == 0:
@@ -361,7 +392,8 @@ class FeishuClient:
             logger.info(f"Got sheetId: {sheet_id}")
 
             # 3. 写入表头 + 数据
-            self._write_spreadsheet_data(spreadsheet_token, sheet_id, todos, headers)
+            if not self._write_spreadsheet_data(spreadsheet_token, sheet_id, todos, headers):
+                return None
 
             # 4. 权限设置（飞书限制，跳过 API 调用，由用户手动分享）
             logger.info(f"Spreadsheet created: {spreadsheet_token}, manual sharing required")
@@ -447,25 +479,16 @@ class FeishuClient:
                 "Content-Type": "application/json; charset=utf-8"
             }
 
-            # 读取A列，找到最后一个有数据的行
-            read_range = f"{sheet_id}!A1:A2000"
-            read_resp = requests.get(
-                f"https://open.feishu.cn/open-apis/sheets/v2/spreadsheets"
-                f"/{spreadsheet_token}/values/{read_range}",
-                headers=headers
-            )
-            rows = read_resp.json().get("data", {}).get("valueRange", {}).get("values", []) or []
-
-            last_row = 1
-            for i in range(len(rows) - 1, -1, -1):
-                if rows[i] and rows[i][0]:
-                    last_row = i + 1
-                    break
-
-            next_row = last_row + 1
+            # 完整读取并确认末行，读取失败绝不从第二行覆盖已有任务。
+            rows = self.read_spreadsheet_todos(spreadsheet_token, sheet_id)
+            if rows is None:
+                return False
+            if any(row['task_id'] == todo_id for row in rows):
+                return True  # 上次写入成功但响应丢失，重试不能产生重复任务。
+            next_row = max((row['row_number'] for row in rows), default=1) + 1
 
             # 写入新行
-            status = "已完成" if todo.completed else "进行中"
+            status = "完成" if todo.completed else "进行中"
             row_data = [
                 str(todo_id),
                 todo.content or "",
@@ -481,7 +504,8 @@ class FeishuClient:
                 f"https://open.feishu.cn/open-apis/sheets/v2/spreadsheets"
                 f"/{spreadsheet_token}/values",
                 headers=headers,
-                json={"valueRange": {"range": range_str, "values": [row_data]}}
+                json={"valueRange": {"range": range_str, "values": [row_data]}},
+                timeout=15
             )
             try:
                 write_data = write_resp.json()
@@ -494,6 +518,8 @@ class FeishuClient:
                 return False
 
             logger.info(f"Appended todo {todo_id} to row {next_row}")
+            if not self.set_status_dropdown(spreadsheet_token, sheet_id, next_row, next_row):
+                logger.warning('Task appended, but status dropdown setup failed')
             return True
 
         except Exception as e:
@@ -525,26 +551,11 @@ class FeishuClient:
                 "Content-Type": "application/json; charset=utf-8"
             }
 
-            # 读取A列找到对应行号
-            read_range = f"{sheet_id}!A1:A2000"
-            read_resp = requests.get(
-                f"https://open.feishu.cn/open-apis/sheets/v2/spreadsheets"
-                f"/{spreadsheet_token}/values/{read_range}",
-                headers=headers
-            )
-            rows = read_resp.json().get("data", {}).get("valueRange", {}).get("values", []) or []
-
-            target_row = None
-            for i, row in enumerate(rows):
-                if i == 0:
-                    continue  # 跳过表头
-                if row and row[0]:
-                    try:
-                        if int(str(row[0])) == todo_id:
-                            target_row = i + 1
-                            break
-                    except (ValueError, TypeError):
-                        pass
+            rows = self.read_spreadsheet_todos(spreadsheet_token, sheet_id)
+            if rows is None:
+                return False
+            target_row = next((row['row_number'] for row in rows
+                               if row['task_id'] == todo_id), None)
 
             if not target_row:
                 logger.warning(f"Todo {todo_id} not found in spreadsheet, skipping column update")
@@ -555,7 +566,8 @@ class FeishuClient:
                 f"https://open.feishu.cn/open-apis/sheets/v2/spreadsheets"
                 f"/{spreadsheet_token}/values",
                 headers=headers,
-                json={"valueRange": {"range": range_str, "values": [[value]]}}
+                json={"valueRange": {"range": range_str, "values": [[value]]}},
+                timeout=15
             )
             try:
                 write_data = write_resp.json()
@@ -576,68 +588,8 @@ class FeishuClient:
 
     def update_todo_status_row(self, spreadsheet_token: str, sheet_id: str,
                                todo_id: int, status: str) -> bool:
-        """更新表格中指定任务的状态列（F列）"""
-        try:
-            import requests
-
-            token = self._get_tenant_access_token()
-            if not token:
-                return False
-
-            headers = {
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json; charset=utf-8"
-            }
-
-            # 读取A列找到对应行号
-            read_range = f"{sheet_id}!A1:A2000"
-            read_resp = requests.get(
-                f"https://open.feishu.cn/open-apis/sheets/v2/spreadsheets"
-                f"/{spreadsheet_token}/values/{read_range}",
-                headers=headers
-            )
-            rows = read_resp.json().get("data", {}).get("valueRange", {}).get("values", []) or []
-
-            target_row = None
-            for i, row in enumerate(rows):
-                if i == 0:
-                    continue  # 跳过表头
-                if row and row[0]:
-                    try:
-                        if int(str(row[0])) == todo_id:
-                            target_row = i + 1  # 转为1-based行号
-                            break
-                    except (ValueError, TypeError):
-                        pass
-
-            if not target_row:
-                logger.warning(f"Todo {todo_id} not found in spreadsheet, skipping status update")
-                return False
-
-            # 更新F列（状态）
-            range_str = f"{sheet_id}!F{target_row}"
-            write_resp = requests.put(
-                f"https://open.feishu.cn/open-apis/sheets/v2/spreadsheets"
-                f"/{spreadsheet_token}/values",
-                headers=headers,
-                json={"valueRange": {"range": range_str, "values": [[status]]}}
-            )
-            try:
-                write_data = write_resp.json()
-            except Exception as e:
-                logger.error(f"Failed to parse status update response: {e}")
-                return False
-
-            if write_data.get("code") != 0:
-                logger.error(f"Failed to update todo status: {write_data}")
-                return False
-
-            logger.info(f"Updated todo {todo_id} status to '{status}' at row {target_row}")
-            return True
-
-        except Exception as e:
-            logger.error(f"Error updating todo status row: {e}", exc_info=True)
-            return False
+        """仅更新状态单元格，保留手动编辑的其他列和备注。"""
+        return self._update_todo_column(spreadsheet_token, sheet_id, todo_id, 'F', status)
 
     def _write_spreadsheet_data(self, spreadsheet_token: str, sheet_id: str,
                                 todos: list, headers: dict,
@@ -652,7 +604,7 @@ class FeishuClient:
             header = [["任务ID", "内容", "负责人", "创建时间", "截止时间", "状态", "备注"]]
             rows = []
             for todo in todos:
-                status = "已完成" if todo.completed else "进行中"
+                status = "完成" if todo.completed else "进行中"
                 note = existing_notes.get(todo.id, "")
                 rows.append([
                     str(todo.id),
@@ -696,6 +648,43 @@ class FeishuClient:
             logger.error(f"Error writing spreadsheet data: {e}", exc_info=True)
             return False
 
+    def set_status_dropdown(self, spreadsheet_token: str, sheet_id: str,
+                            start_row: int = 2, end_row: int = None) -> bool:
+        try:
+            import requests
+            token = self._get_tenant_access_token()
+            if not token:
+                return False
+            headers = {'Authorization': f'Bearer {token}'}
+            base_url = ('https://open.feishu.cn/open-apis/sheets/v2/spreadsheets'
+                        f'/{spreadsheet_token}')
+            if end_row is None:
+                response = requests.get(f'{base_url}/metainfo', headers=headers, timeout=15)
+                response.raise_for_status()
+                metadata = response.json()
+                if metadata.get('code') != 0:
+                    return False
+                sheet = next((sheet for sheet in metadata.get('data', {}).get('sheets', [])
+                              if sheet.get('sheetId') == sheet_id), None)
+                if not sheet or not isinstance(sheet.get('rowCount'), int):
+                    return False
+                end_row = sheet['rowCount']
+            if start_row < 2 or end_row < start_row:
+                return False
+            response = requests.post(
+                f'{base_url}/dataValidation', headers=headers,
+                json={'range': f'{sheet_id}!F{start_row}:F{end_row}',
+                      'dataValidation': {'type': 'list',
+                                         'conditionValues': ['完成', '进行中'],
+                                         'options': {'multipleValues': False}}},
+                timeout=15
+            )
+            response.raise_for_status()
+            return response.json().get('code') == 0
+        except Exception:
+            logger.warning('Failed to configure status dropdown')
+            return False
+
     @staticmethod
     def _to_cst(utc_str: str) -> str:
         """将 UTC 时间字符串转为北京时间（UTC+8）显示"""
@@ -714,7 +703,8 @@ class FeishuClient:
             import requests
             resp = requests.post(
                 "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
-                json={"app_id": self.app_id, "app_secret": self.app_secret}
+                json={"app_id": self.app_id, "app_secret": self.app_secret},
+                timeout=15
             )
             data = resp.json()
             if data.get("code") == 0:

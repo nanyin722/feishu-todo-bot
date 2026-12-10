@@ -65,6 +65,15 @@ class Database:
             except Exception:
                 pass
 
+            # 表格删除采用软删除；只有成功写入表格的任务才参与缺失行检测。
+            # 旧版本任务默认视为已导出，兼容已有群组的表格。
+            for column in ("sheet_deleted BOOLEAN DEFAULT 0",
+                           "spreadsheet_synced BOOLEAN DEFAULT 1"):
+                if column.split()[0] not in {
+                    row['name'] for row in cursor.execute("PRAGMA table_info(todos)")
+                }:
+                    cursor.execute(f"ALTER TABLE todos ADD COLUMN {column}")
+
             # 创建索引
             cursor.execute("""
                 CREATE INDEX IF NOT EXISTS idx_chat_deadline
@@ -106,8 +115,9 @@ class Database:
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                INSERT INTO todos (chat_id, user_id, user_name, content, deadline, assignee_id, assignee_name)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO todos (chat_id, user_id, user_name, content, deadline,
+                                   assignee_id, assignee_name, spreadsheet_synced)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0)
             """, (todo.chat_id, todo.user_id, todo.user_name, todo.content, todo.deadline,
                   todo.assignee_id, todo.assignee_name))
 
@@ -119,7 +129,7 @@ class Database:
         """根据ID获取待办"""
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT * FROM todos WHERE id = ?", (todo_id,))
+            cursor.execute("SELECT * FROM todos WHERE id = ? AND sheet_deleted = 0", (todo_id,))
             row = cursor.fetchone()
 
             if row:
@@ -134,14 +144,16 @@ class Database:
             if include_completed:
                 cursor.execute("""
                     SELECT * FROM todos
-                    WHERE chat_id = ?
-                    ORDER BY deadline ASC, created_at ASC
+                    WHERE chat_id = ? AND sheet_deleted = 0
+                    ORDER BY CASE WHEN deadline = '' THEN 1 ELSE 0 END,
+                             deadline ASC, created_at ASC, id ASC
                 """, (chat_id,))
             else:
                 cursor.execute("""
                     SELECT * FROM todos
-                    WHERE chat_id = ? AND completed = 0
-                    ORDER BY deadline ASC, created_at ASC
+                    WHERE chat_id = ? AND sheet_deleted = 0 AND completed = 0
+                    ORDER BY CASE WHEN deadline = '' THEN 1 ELSE 0 END,
+                             deadline ASC, created_at ASC, id ASC
                 """, (chat_id,))
 
             rows = cursor.fetchall()
@@ -153,7 +165,7 @@ class Database:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT * FROM todos
-                WHERE date(deadline) = ? AND completed = 0 AND reminded_daily = ?
+                WHERE date(deadline) = ? AND completed = 0 AND sheet_deleted = 0 AND reminded_daily = ?
                 ORDER BY chat_id, created_at ASC
             """, (deadline.strftime('%Y-%m-%d'), 1 if reminded else 0))
 
@@ -202,27 +214,27 @@ class Database:
             cursor = conn.cursor()
             today = date.today().strftime('%Y-%m-%d')
 
-            cursor.execute("SELECT COUNT(*) as cnt FROM todos WHERE chat_id = ?", (chat_id,))
+            cursor.execute("SELECT COUNT(*) as cnt FROM todos WHERE chat_id = ? AND sheet_deleted = 0", (chat_id,))
             total = cursor.fetchone()['cnt']
 
-            cursor.execute("SELECT COUNT(*) as cnt FROM todos WHERE chat_id = ? AND completed = 1",
+            cursor.execute("SELECT COUNT(*) as cnt FROM todos WHERE chat_id = ? AND sheet_deleted = 0 AND completed = 1",
                            (chat_id,))
             completed = cursor.fetchone()['cnt']
 
             cursor.execute("""SELECT COUNT(*) as cnt FROM todos
-                WHERE chat_id = ? AND completed = 0
+                WHERE chat_id = ? AND sheet_deleted = 0 AND completed = 0
                 AND deadline IS NOT NULL AND deadline != ''
                 AND date(deadline) < ?""", (chat_id, today))
             overdue = cursor.fetchone()['cnt']
 
             cursor.execute("""SELECT COUNT(*) as cnt FROM todos
-                WHERE chat_id = ? AND completed = 0
+                WHERE chat_id = ? AND sheet_deleted = 0 AND completed = 0
                 AND date(deadline) = ?""", (chat_id, today))
             due_today = cursor.fetchone()['cnt']
 
             cursor.execute("""SELECT user_name, COUNT(*) as total,
                 SUM(CASE WHEN completed = 1 THEN 1 ELSE 0 END) as done
-                FROM todos WHERE chat_id = ?
+                FROM todos WHERE chat_id = ? AND sheet_deleted = 0 AND completed = 0
                 GROUP BY user_id, user_name ORDER BY total DESC LIMIT 5""", (chat_id,))
             creators = [dict(r) for r in cursor.fetchall()]
 
@@ -239,7 +251,7 @@ class Database:
         """删除待办"""
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("DELETE FROM todos WHERE id = ?", (todo_id,))
+            cursor.execute("UPDATE todos SET sheet_deleted = 1 WHERE id = ? AND sheet_deleted = 0", (todo_id,))
 
             success = cursor.rowcount > 0
             if success:
@@ -312,7 +324,7 @@ class Database:
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
-                "SELECT user_name, user_id, assignee_name, assignee_id FROM todos WHERE chat_id = ?",
+                "SELECT user_name, user_id, assignee_name, assignee_id FROM todos WHERE chat_id = ? AND sheet_deleted = 0",
                 (chat_id,)
             )
             rows = cursor.fetchall()
@@ -328,6 +340,64 @@ class Database:
                         if n and i:
                             name_map[n] = i
             return name_map
+
+    def get_todos_for_spreadsheet_sync(self, chat_id: str) -> List[Todo]:
+        """包含软删除的任务，以支持表格撤销删除。"""
+        with self.get_connection() as conn:
+            rows = conn.execute("SELECT * FROM todos WHERE chat_id = ?", (chat_id,)).fetchall()
+            return [Todo.from_dict(dict(row)) for row in rows]
+
+    def mark_spreadsheet_synced(self, chat_id: str, todo_ids: List[int]):
+        """记录成功导出的任务，防止把追加失败的新任务误判成表格删除。"""
+        with self.get_connection() as conn:
+            conn.executemany(
+                "UPDATE todos SET spreadsheet_synced = 1 WHERE chat_id = ? AND id = ?",
+                [(chat_id, todo_id) for todo_id in todo_ids]
+            )
+
+    def get_pending_spreadsheet_todos(self, chat_id: str) -> List[Todo]:
+        with self.get_connection() as conn:
+            rows = conn.execute("""
+                SELECT * FROM todos WHERE chat_id = ? AND sheet_deleted = 0
+                AND spreadsheet_synced = 0 ORDER BY id
+            """, (chat_id,)).fetchall()
+            return [Todo.from_dict(dict(row)) for row in rows]
+
+    def apply_spreadsheet_snapshot(self, chat_id: str, rows: List[dict],
+                                   known_ids: set):
+        """原子应用已验证的完整快照；只删除读取前已存在且已导出的任务。"""
+        seen_ids = {row['task_id'] for row in rows}
+        now = datetime.now().isoformat()
+        with self.get_connection() as conn:
+            for row in rows:
+                conn.execute("""
+                    UPDATE todos SET content = ?, deadline = ?,
+                        assignee_name = ?, assignee_id = ?,
+                        reminded_daily = CASE
+                            WHEN deadline != ? OR (completed = 1 AND ? = 0)
+                            THEN 0 ELSE reminded_daily END,
+                        completed_at = CASE
+                            WHEN ? = 0 THEN NULL
+                            WHEN completed = 0 THEN ? ELSE completed_at END,
+                        completed = ?, sheet_deleted = ?, spreadsheet_synced = 1
+                    WHERE chat_id = ? AND id = ?
+                """, (row['content'], row['deadline'], row['assignee_name'],
+                      row['assignee_id'], row['deadline'], row['completed'],
+                      row['completed'], now, row['completed'], row['deleted'],
+                      chat_id, row['task_id']))
+            conn.executemany("""
+                UPDATE todos SET sheet_deleted = 1
+                WHERE chat_id = ? AND id = ? AND spreadsheet_synced = 1
+            """, [(chat_id, todo_id) for todo_id in known_ids - seen_ids])
+
+    def get_spreadsheet_chats(self) -> List[str]:
+        """包括全部任务已完成/删除的群，以便同步重新打开的任务。"""
+        with self.get_connection() as conn:
+            rows = conn.execute("""
+                SELECT chat_id FROM reminder_config
+                WHERE spreadsheet_token IS NOT NULL AND spreadsheet_token != ''
+            """).fetchall()
+            return [row['chat_id'] for row in rows]
 
     def get_all_enabled_chats(self) -> List[str]:
         """获取所有启用提醒的群组"""
@@ -345,7 +415,10 @@ class Database:
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                SELECT DISTINCT chat_id FROM todos WHERE completed = 0
+                SELECT DISTINCT chat_id FROM todos WHERE completed = 0 AND sheet_deleted = 0
+                UNION
+                SELECT chat_id FROM reminder_config
+                WHERE spreadsheet_token IS NOT NULL AND spreadsheet_token != ''
             """)
 
             rows = cursor.fetchall()

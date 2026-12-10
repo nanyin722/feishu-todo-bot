@@ -30,6 +30,9 @@ class Settings:
 
         # 数据库配置
         self.DATABASE_PATH = os.getenv('DATABASE_PATH', './data/todos.db')
+        self.DATABASE_URL = os.getenv('DATABASE_URL', '').strip()
+        if self.DATABASE_URL and not self.DATABASE_URL.startswith(('postgresql://', 'postgres://')):
+            raise ValueError('DATABASE_URL must be a PostgreSQL connection string')
 
         # 日志配置
         self.LOG_LEVEL = os.getenv('LOG_LEVEL', 'INFO').upper()
@@ -102,7 +105,7 @@ class Settings:
 
     def get_database_url(self) -> str:
         """获取数据库URL"""
-        return self.DATABASE_PATH
+        return self.DATABASE_URL or self.DATABASE_PATH
 
     def to_dict(self) -> dict:
         """转换为字典（隐藏敏感信息）"""
@@ -115,6 +118,7 @@ class Settings:
             'FLASK_PORT': self.FLASK_PORT,
             'FLASK_DEBUG': self.FLASK_DEBUG,
             'DATABASE_PATH': self.DATABASE_PATH,
+            'DATABASE_URL': '***' if self.DATABASE_URL else '',
             'LOG_LEVEL': self.LOG_LEVEL,
             'LOG_FILE': self.LOG_FILE,
         }

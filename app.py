@@ -7,9 +7,10 @@ from collections import deque
 from flask import Flask, request, jsonify
 
 from config.settings import settings
-from database.db import Database
+from database.storage import create_database
 from bot.feishu_client import FeishuClient
 from bot.message_handler import MessageHandler
+from bot.spreadsheet_sync import SpreadsheetSyncService, SpreadsheetSyncError
 from scheduler.reminder import ReminderService
 from scheduler.jobs import create_scheduler
 
@@ -26,8 +27,8 @@ app = Flask(__name__)
 logger.info("Initializing application components...")
 
 # 数据库
-database = Database(settings.get_database_url())
-logger.info(f"Database initialized: {settings.get_database_url()}")
+database = create_database(settings.get_database_url())
+logger.info('Database initialized: %s', 'PostgreSQL' if settings.DATABASE_URL else 'SQLite')
 
 # 飞书客户端
 feishu_client = FeishuClient(
@@ -37,12 +38,15 @@ feishu_client = FeishuClient(
 )
 logger.info("Feishu client initialized")
 
+# 共用同步服务及每群锁，防止后台同步与消息写入冲突
+spreadsheet_sync = SpreadsheetSyncService(feishu_client, database)
+
 # 消息处理器
-message_handler = MessageHandler(feishu_client, database)
+message_handler = MessageHandler(feishu_client, database, spreadsheet_sync)
 logger.info("Message handler initialized")
 
 # 提醒服务
-reminder_service = ReminderService(feishu_client, database)
+reminder_service = ReminderService(feishu_client, database, spreadsheet_sync)
 logger.info("Reminder service initialized")
 
 # 调度器
@@ -150,12 +154,16 @@ def get_todos():
         if not chat_id:
             return jsonify({'error': 'chat_id is required'}), 400
 
-        todos = database.get_todos_by_chat(chat_id, include_completed=False)
+        with spreadsheet_sync.chat_lock(chat_id):
+            spreadsheet_sync.sync_chat(chat_id)
+            todos = database.get_todos_by_chat(chat_id, include_completed=False)
         return jsonify({
             'count': len(todos),
             'todos': [todo.to_dict() for todo in todos]
         })
 
+    except SpreadsheetSyncError:
+        return jsonify({'error': 'Spreadsheet sync failed; stale data is not returned'}), 503
     except Exception as e:
         logger.error(f"Error getting todos: {e}", exc_info=True)
         return jsonify({'error': str(e)}), 500
