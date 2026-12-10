@@ -25,8 +25,14 @@ class StatusDropdownTests(unittest.TestCase):
             self.assertTrue(self.client.set_status_dropdown('token', 'sheet'))
             body = post.call_args.kwargs['json']
             self.assertEqual(body['range'], 'sheet!F2:F2501')
+            self.assertEqual(body['dataValidationType'], 'list')
+            self.assertNotIn('type', body['dataValidation'])
             self.assertEqual(body['dataValidation']['conditionValues'], ['完成', '进行中'])
             self.assertFalse(body['dataValidation']['options']['multipleValues'])
+            self.assertTrue(body['dataValidation']['options']['highlightValidData'])
+            self.assertEqual(body['dataValidation']['options']['colors'], ['#34C759', '#FFCC00'])
+            self.assertEqual(post.call_args.kwargs['headers']['Content-Type'],
+                             'application/json; charset=utf-8')
             self.assertEqual(post.call_args.kwargs['timeout'], 15)
             put.assert_not_called()
 
@@ -36,6 +42,21 @@ class StatusDropdownTests(unittest.TestCase):
             self.assertTrue(self.client.set_status_dropdown('token', 'sheet', 9, 9))
             self.assertEqual(post.call_args.kwargs['json']['range'], 'sheet!F9:F9')
             get.assert_not_called()
+
+    def test_each_request_stays_within_5000_row_limit(self):
+        with patch('requests.post', return_value=self.response({'code': 0})) as post:
+            self.assertTrue(self.client.set_status_dropdown('token', 'sheet', 2, 10003))
+            ranges = [call.kwargs['json']['range'] for call in post.call_args_list]
+            self.assertEqual(ranges, ['sheet!F2:F5001', 'sheet!F5002:F10001', 'sheet!F10002:F10003'])
+
+    def test_failed_batch_stops_and_logs_error_code_without_credentials(self):
+        with patch('requests.post', side_effect=[self.response({'code': 0}),
+                                                self.response({'code': 91403})]) as post:
+            with patch('bot.feishu_client.logger.warning') as warning:
+                self.assertFalse(self.client.set_status_dropdown('token', 'sheet', 2, 10003))
+            self.assertEqual(post.call_count, 2)
+            self.assertEqual(warning.call_args.args[1], 91403)
+            self.assertNotIn('test-token', str(warning.call_args))
 
     def test_permission_failure_is_not_reported_as_success(self):
         with patch('requests.post', return_value=self.response({'code': 999})):

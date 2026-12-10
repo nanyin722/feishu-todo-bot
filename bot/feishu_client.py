@@ -655,7 +655,8 @@ class FeishuClient:
             token = self._get_tenant_access_token()
             if not token:
                 return False
-            headers = {'Authorization': f'Bearer {token}'}
+            headers = {'Authorization': f'Bearer {token}',
+                       'Content-Type': 'application/json; charset=utf-8'}
             base_url = ('https://open.feishu.cn/open-apis/sheets/v2/spreadsheets'
                         f'/{spreadsheet_token}')
             if end_row is None:
@@ -671,16 +672,25 @@ class FeishuClient:
                 end_row = sheet['rowCount']
             if start_row < 2 or end_row < start_row:
                 return False
-            response = requests.post(
-                f'{base_url}/dataValidation', headers=headers,
-                json={'range': f'{sheet_id}!F{start_row}:F{end_row}',
-                      'dataValidation': {'type': 'list',
-                                         'conditionValues': ['完成', '进行中'],
-                                         'options': {'multipleValues': False}}},
-                timeout=15
-            )
-            response.raise_for_status()
-            return response.json().get('code') == 0
+            for batch_start in range(start_row, end_row + 1, 5000):
+                batch_end = min(batch_start + 4999, end_row)
+                response = requests.post(
+                    f'{base_url}/dataValidation', headers=headers,
+                    json={'range': f'{sheet_id}!F{batch_start}:F{batch_end}',
+                          'dataValidationType': 'list',
+                          'dataValidation': {'conditionValues': ['完成', '进行中'],
+                                             'options': {'multipleValues': False,
+                                                         'highlightValidData': True,
+                                                         'colors': ['#34C759', '#FFCC00']}}},
+                    timeout=15
+                )
+                response.raise_for_status()
+                data = response.json()
+                if data.get('code') != 0:
+                    logger.warning('Status dropdown setup rejected: code=%s, http_status=%s',
+                                   data.get('code'), response.status_code)
+                    return False
+            return True
         except Exception:
             logger.warning('Failed to configure status dropdown')
             return False
