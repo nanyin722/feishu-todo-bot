@@ -114,6 +114,28 @@ class SyncTests(unittest.TestCase):
                                               deadline=deadline or self.today, status=status))
         return task_id
 
+    def test_added_todo_is_saved_and_synced_without_confirmation(self):
+        with patch.object(self.handler.todo_parser, 'parse_todo', return_value=('静默测试', self.today)):
+            self.assertTrue(self.handler.handle_todo_message('chat', 'owner', '创建者', '测试消息'))
+        todos = self.db.get_todos_by_chat('chat')
+        self.assertEqual(len(todos), 1)
+        self.assertEqual(todos[0].content, '静默测试')
+        self.assertEqual(self.client.rows['chat'][0]['task_id'], todos[0].id)
+        self.assertEqual(self.db.get_pending_spreadsheet_todos('chat'), [])
+        self.assertEqual(self.client.messages, [])
+
+    def test_added_todo_without_spreadsheet_is_also_silent(self):
+        with patch.object(self.handler.todo_parser, 'parse_todo', return_value=('本地测试', self.today)):
+            self.assertTrue(self.handler.handle_todo_message('unbound', 'owner', '创建者', '测试消息'))
+        self.assertEqual(len(self.db.get_todos_by_chat('unbound')), 1)
+        self.assertEqual(self.client.messages, [])
+
+    def test_add_sync_failure_still_sends_warning(self):
+        self.client.rows['chat'] = None
+        self.assertFalse(self.handler.handle_todo_message('chat', 'owner', '创建者', '测试消息'))
+        self.assertIn('表格同步失败', self.client.messages[-1][1])
+        self.assertEqual(self.db.get_todos_by_chat('chat'), [])
+
     def test_completed_state_persisted_and_all_reminders_exclude_it(self):
         done = self.add('已完成任务', status='已完成')
         active = self.add('仍需处理')

@@ -232,19 +232,6 @@ class MessageHandler:
             # 追加到表格末尾（不覆盖已有数据）
             self._append_todo_to_spreadsheet(chat_id, todo_id, todo)
 
-            # 构建确认消息
-            deadline_str = f"\n截止时间: {deadline}" if deadline else "\n截止时间: 未设置"
-            assignee_str = f"\n负责人: {assignee_name}" if assignee_name else ""
-            reply = (
-                f"✅ 待办已添加\n\n"
-                f"任务ID: {todo_id}\n"
-                f"内容: {content}"
-                f"{deadline_str}"
-                f"\n创建者: {user_name}"
-                f"{assignee_str}"
-            )
-            self.feishu_client.send_text_message(chat_id, reply)
-
             return True
 
         except Exception as e:
