@@ -50,6 +50,17 @@ class SpreadsheetSyncService:
                 return parsed.strftime('%Y-%m-%d %H:%M' if match.group(4) else '%Y-%m-%d')
             except ValueError:
                 pass
+        match = re.fullmatch(r'(\d{1,2})/(\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?', text)
+        if match:
+            today = datetime.now().date()
+            try:
+                parsed = datetime(today.year, int(match.group(1)), int(match.group(2)),
+                                  int(match.group(3) or 0), int(match.group(4) or 0))
+                if parsed.date() < today:
+                    parsed = parsed.replace(year=today.year + 1)
+                return parsed.strftime('%Y-%m-%d %H:%M' if match.group(3) else '%Y-%m-%d')
+            except ValueError:
+                pass
         for fmt in ('%Y-%m-%d', '%Y-%m-%d %H:%M', '%Y-%m-%d %H:%M:%S',
                     '%Y/%m/%d', '%Y/%m/%d %H:%M', '%Y/%m/%d %H:%M:%S',
                     '%Y年%m月%d日'):
@@ -95,6 +106,7 @@ class SpreadsheetSyncService:
                 raise SpreadsheetSyncError('表格读取失败，请检查云文档权限或网络')
             name_map = self.database.get_name_to_open_id_map(chat_id)
             snapshot = []
+            deadline_backfills = []
             seen = set()
             # 先验证所有行，任何错误都不能把局部读取当成删除依据。
             for row in rows:
@@ -109,6 +121,13 @@ class SpreadsheetSyncService:
                     continue
                 if todo is None or todo.chat_id != chat_id:
                     raise SpreadsheetSyncError(f'表格中任务ID {task_id} 不属于本群，不能手动改任务ID')
+                raw_deadline = row['deadline']
+                deadline = self.normalize_deadline(raw_deadline)
+                if not deadline and str(raw_deadline or '').strip() in ('', '未设置'):
+                    from .todo_parser import NaturalDateParser
+                    deadline = NaturalDateParser.parse(str(row['content'] or '')) or ''
+                    if deadline:
+                        deadline_backfills.append((task_id, deadline))
                 assignee_name = str(row['assignee_name'] or '').strip()
                 assignee_name = assignee_name.replace('，', ',').replace('、', ',')
                 # 负责人清空/换成未知姓名时清除旧ID，不能继续@原负责人。
@@ -122,12 +141,19 @@ class SpreadsheetSyncService:
                 snapshot.append({
                     'task_id': task_id,
                     'content': str(row['content'] or ''),
-                    'deadline': self.normalize_deadline(row['deadline']),
+                    'deadline': deadline,
                     'assignee_name': assignee_name or None,
                     'assignee_id': assignee_id,
                     'completed': completed,
                     'deleted': deleted,
                 })
+            if hasattr(self.feishu_client, 'update_todo_deadline_row'):
+                for task_id, deadline in deadline_backfills:
+                    if not self.feishu_client.update_todo_deadline_row(
+                            config.spreadsheet_token, config.spreadsheet_sheet_id,
+                            task_id, deadline):
+                        logger.warning('Could not backfill inferred deadline for task %s', task_id)
+
             if hasattr(self.feishu_client, 'update_spreadsheet_display_numbers'):
                 if not self.feishu_client.update_spreadsheet_display_numbers(
                         config.spreadsheet_token, config.spreadsheet_sheet_id, rows):

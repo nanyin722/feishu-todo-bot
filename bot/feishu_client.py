@@ -243,6 +243,7 @@ class FeishuClient:
             result = []
             seen_ids = set()
             display_header = ''
+            system_id_header = ''
             for start in range(1, sheet['rowCount'] + 1, 500):
                 end = min(start + 499, sheet['rowCount'])
                 resp = requests.get(
@@ -265,7 +266,8 @@ class FeishuClient:
                             '任务ID', '内容', '负责人', '创建时间', '截止时间', '状态']:
                         logger.warning('Unexpected spreadsheet header; refusing snapshot')
                         return None
-                    display_header = rows[0][7] if len(rows[0]) > 7 else ''
+                    display_header = rows[0][0]
+                    system_id_header = rows[0][7] if len(rows[0]) > 7 else ''
                     rows = rows[1:]
                     first_data_row = 2
                 for offset, row in enumerate(rows):
@@ -273,7 +275,9 @@ class FeishuClient:
                         return None
                     if not any(cell is not None and cell != '' for cell in row[:7]):
                         continue
-                    raw_id = str(row[0]).strip() if row else ''
+                    padded = row + [''] * max(0, 8 - len(row))
+                    stable_id = padded[7] if system_id_header == '系统任务ID' else padded[0]
+                    raw_id = str(stable_id).strip() if stable_id is not None else ''
                     if not re.fullmatch(r'[1-9]\d*(?:\.0+)?', raw_id):
                         logger.warning('Invalid task ID in spreadsheet; refusing snapshot')
                         return None
@@ -281,7 +285,6 @@ class FeishuClient:
                     if task_id in seen_ids:
                         return None
                     seen_ids.add(task_id)
-                    padded = row + [''] * max(0, 8 - len(row))
                     # 不将富文本/人员对象错误地转成字符串再覆盖数据库。
                     if any(isinstance(cell, (list, dict)) for cell in padded[:6]):
                         return None
@@ -292,8 +295,9 @@ class FeishuClient:
                         'assignee_name': str(padded[2] or ''),
                         'deadline': padded[4] if padded[4] is not None else '',
                         'status': str(padded[5] or '进行中'),
-                        'display_number': padded[7],
+                        'display_number': padded[0] if system_id_header == '系统任务ID' else padded[7],
                         'display_header': display_header,
+                        'system_id_header': system_id_header,
                     })
             return result
         except Exception:
@@ -427,7 +431,7 @@ class FeishuClient:
             # 1. 读取现有备注列（G列）
             existing_notes = {}
             try:
-                read_range = f"{sheet_id}!A2:H1000"
+                read_range = f"{sheet_id}!A1:H1000"
                 read_resp = requests.get(
                     f"https://open.feishu.cn/open-apis/sheets/v2/spreadsheets"
                     f"/{spreadsheet_token}/values/{read_range}",
@@ -436,12 +440,16 @@ class FeishuClient:
                 read_data = read_resp.json()
                 if read_data.get("code") == 0:
                     rows = read_data.get("data", {}).get("valueRange", {}).get("values", []) or []
-                    for row in rows:
-                        if row and row[0]:
+                    system_ids_in_h = bool(rows and len(rows[0]) > 7
+                                           and rows[0][7] == '系统任务ID')
+                    for row in rows[1:]:
+                        if row:
                             try:
-                                task_id = int(str(row[0]))
+                                raw_id = row[7] if system_ids_in_h and len(row) > 7 else row[0]
+                                task_id = int(str(raw_id))
                                 note = row[6] if len(row) > 6 else ""
-                                existing_notes[task_id] = note or ""
+                                if task_id:
+                                    existing_notes[task_id] = note or ""
                             except (ValueError, TypeError):
                                 pass
             except Exception as e:
@@ -470,13 +478,12 @@ class FeishuClient:
 
     def update_spreadsheet_display_numbers(self, spreadsheet_token: str, sheet_id: str,
                                            rows: list) -> bool:
-        """Keep a sheet-local display sequence separate from stable task IDs."""
-        if not rows:
-            return True
+        """Store sequential sheet numbers in column A and stable task IDs in H."""
         sorted_rows = sorted(rows, key=lambda row: row['row_number'])
         numbers_are_current = all(
             str(row.get('display_number', '')).strip() in (str(index), f'{index}.0')
-            and row.get('display_header') == '序号（本表）'
+            and str(row.get('task_id', '')).strip() == str(row.get('stable_task_id', row.get('task_id', '')))
+            and row.get('system_id_header') == '系统任务ID'
             for index, row in enumerate(sorted_rows, 1)
         )
         if numbers_are_current:
@@ -490,24 +497,49 @@ class FeishuClient:
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json; charset=utf-8"
             }
-            row_numbers = {row['row_number']: index for index, row in enumerate(sorted_rows, 1)}
-            last_row = max(row_numbers)
-            values = [["序号（本表）"]]
-            values.extend([[row_numbers.get(row_number, "")]
-                           for row_number in range(2, last_row + 1)])
+            last_row = max((row['row_number'] for row in sorted_rows), default=1)
+            if last_row < 2:
+                for cell, value in (("H1", "系统任务ID"), ("A1", "任务ID")):
+                    response = requests.put(
+                        f"https://open.feishu.cn/open-apis/sheets/v2/spreadsheets/{spreadsheet_token}/values",
+                        headers=headers,
+                        json={"valueRange": {"range": f"{sheet_id}!{cell}", "values": [[value]]}},
+                        timeout=15
+                    )
+                    if response.json().get("code") != 0:
+                        return False
+                return True
+            numbers_by_row = {row['row_number']: index
+                              for index, row in enumerate(sorted_rows, 1)}
+            ids_by_row = {row['row_number']: row['task_id'] for row in sorted_rows}
+            system_ids = [["系统任务ID"]]
+            system_ids.extend([[ids_by_row.get(row_number, "")]
+                               for row_number in range(2, last_row + 1)])
             response = requests.put(
                 f"https://open.feishu.cn/open-apis/sheets/v2/spreadsheets/{spreadsheet_token}/values",
                 headers=headers,
-                json={"valueRange": {"range": f"{sheet_id}!H1:H{last_row}", "values": values}},
+                json={"valueRange": {"range": f"{sheet_id}!H1:H{last_row}", "values": system_ids}},
                 timeout=15
             )
-            data = response.json()
-            if data.get("code") != 0:
-                logger.warning("Failed to refresh sheet display numbers: %s", data)
+            if response.json().get("code") != 0:
+                logger.warning("Failed to preserve stable IDs in spreadsheet column H")
+                return False
+            display_numbers = [["任务ID"]]
+            display_numbers.extend([[numbers_by_row.get(row_number, "")]
+                                    for row_number in range(2, last_row + 1)])
+            response = requests.put(
+                f"https://open.feishu.cn/open-apis/sheets/v2/spreadsheets/{spreadsheet_token}/values",
+                headers=headers,
+                json={"valueRange": {"range": f"{sheet_id}!A1:A{last_row}",
+                                     "values": display_numbers}},
+                timeout=15
+            )
+            if response.json().get("code") != 0:
+                logger.warning("Failed to write sequential IDs in spreadsheet column A")
                 return False
             return True
         except Exception:
-            logger.exception("Failed to refresh sheet display numbers")
+            logger.exception("Failed to refresh per-sheet task IDs")
             return False
 
     def append_todo_row(self, spreadsheet_token: str, sheet_id: str,
@@ -531,31 +563,22 @@ class FeishuClient:
                 return False
             if any(row['task_id'] == todo_id for row in rows):
                 return True  # 上次写入成功但响应丢失，重试不能产生重复任务。
-            if rows and not self.update_spreadsheet_display_numbers(spreadsheet_token, sheet_id, rows):
+            if not self.update_spreadsheet_display_numbers(spreadsheet_token, sheet_id, rows):
                 return False
-            if not rows:
-                header_response = requests.put(
-                    f"https://open.feishu.cn/open-apis/sheets/v2/spreadsheets/{spreadsheet_token}/values",
-                    headers=headers,
-                    json={"valueRange": {"range": f"{sheet_id}!H1", "values": [["序号（本表）"]]}},
-                    timeout=15
-                )
-                if header_response.json().get("code") != 0:
-                    return False
             next_row = max((row['row_number'] for row in rows), default=1) + 1
             display_number = len(rows) + 1
 
             # 写入新行
             status = "完成" if todo.completed else "进行中"
             row_data = [
-                str(todo_id),
+                display_number,
                 todo.content or "",
                 todo.assignee_name or todo.user_name or "",
                 todo.created_at and self._to_cst(todo.created_at) or "",
                 todo.deadline or "未设置",
                 status,
                 "",
-                display_number
+                str(todo_id)
             ]
 
             range_str = f"{sheet_id}!A{next_row}:H{next_row}"
@@ -660,20 +683,20 @@ class FeishuClient:
             if existing_notes is None:
                 existing_notes = {}
 
-            header = [["任务ID", "内容", "负责人", "创建时间", "截止时间", "状态", "备注", "序号（本表）"]]
+            header = [["任务ID", "内容", "负责人", "创建时间", "截止时间", "状态", "备注", "系统任务ID"]]
             rows = []
             for todo in todos:
                 status = "完成" if todo.completed else "进行中"
                 note = existing_notes.get(todo.id, "")
                 rows.append([
-                    str(todo.id),
+                    len(rows) + 1,
                     todo.content or "",
                     todo.assignee_name or todo.user_name or "",
                     self._to_cst(todo.created_at or ""),
                     todo.deadline or "未设置",
                     status,
                     note,
-                    len(rows) + 1
+                    str(todo.id)
                 ])
 
             all_rows = header + rows

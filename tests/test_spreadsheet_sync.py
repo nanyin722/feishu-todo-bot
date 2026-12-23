@@ -174,6 +174,16 @@ class SyncTests(unittest.TestCase):
         self.assertTrue(self.db.get_todo_by_id(second).completed)
         self.assertFalse(self.db.get_todo_by_id(third).completed)
 
+    def test_missing_deadline_is_inferred_from_content_and_written_back(self):
+        task = self.add('12/28需关闭排期')
+        self.client.rows['chat'][0]['deadline'] = '未设置'
+        self.sync.sync_chat('chat')
+        todo = self.db.get_todo_by_id(task)
+        today = datetime.now().date()
+        target_year = today.year if today <= today.replace(month=12, day=28) else today.year + 1
+        self.assertEqual(todo.deadline, f'{target_year}-12-28')
+        self.assertEqual(self.client.rows['chat'][0]['deadline'], todo.deadline)
+
     def test_list_stats_and_reusing_table_pull_edits_without_rewrite(self):
         task = self.add('原来的内容')
         self.client.rows['chat'][0].update(content='表格的新内容', status='完成')
@@ -458,6 +468,15 @@ class SpreadsheetReadTests(unittest.TestCase):
         for call in get.call_args_list:
             self.assertEqual(call.kwargs['timeout'], 15)
 
+    def test_reads_display_sequence_from_a_and_stable_id_from_h(self):
+        rows, _ = self.read([self.meta(), self.values([
+            HEADER + ['备注', '系统任务ID'],
+            [1, '第一项', '', '', '', '进行中', '', 928],
+            [2, '第二项', '', '', '', '进行中', '', 934],
+        ])])
+        self.assertEqual([row['task_id'] for row in rows], [928, 934])
+        self.assertEqual([row['display_number'] for row in rows], [1, 2])
+
     def test_empty_valid_sheet_is_distinct_from_failure(self):
         rows, _ = self.read([self.meta(), self.values([HEADER])])
         self.assertEqual(rows, [])
@@ -507,17 +526,19 @@ class SpreadsheetReadTests(unittest.TestCase):
         with patch.object(self.client, '_get_tenant_access_token', return_value='token'), \
                 patch('requests.put', return_value=self.response({'code': 0})) as put:
             self.assertTrue(self.client.update_spreadsheet_display_numbers('token', 'sheet', rows))
-        payload = put.call_args.kwargs['json']['valueRange']
-        self.assertEqual(payload['range'], 'sheet!H1:H4')
-        self.assertEqual(payload['values'], [['序号（本表）'], [1], [''], [2]])
+        calls = [call.kwargs['json']['valueRange'] for call in put.call_args_list]
+        self.assertEqual(calls[0]['range'], 'sheet!H1:H4')
+        self.assertEqual(calls[0]['values'], [['系统任务ID'], [928], [''], [934]])
+        self.assertEqual(calls[1]['range'], 'sheet!A1:A4')
+        self.assertEqual(calls[1]['values'], [['任务ID'], [1], [''], [2]])
         self.assertEqual([row['task_id'] for row in rows], [928, 934])
 
     def test_current_sheet_display_numbers_do_not_trigger_write(self):
         rows = [
             {'task_id': 928, 'row_number': 2, 'display_number': '1',
-             'display_header': '序号（本表）'},
+             'system_id_header': '系统任务ID'},
             {'task_id': 934, 'row_number': 3, 'display_number': '2.0',
-             'display_header': '序号（本表）'},
+             'system_id_header': '系统任务ID'},
         ]
         with patch('requests.put') as put:
             self.assertTrue(self.client.update_spreadsheet_display_numbers('token', 'sheet', rows))

@@ -66,6 +66,18 @@ class NaturalDateParser:
             except ValueError:
                 pass
 
+        # M/D 月日格式：年份省略时取最近的未来日期。
+        m = re.search(r'(?<![\d/])(\d{1,2})/(\d{1,2})(?![\d/])', text)
+        if m:
+            month, day = int(m.group(1)), int(m.group(2))
+            try:
+                candidate = date(today.year, month, day)
+                if candidate < today:
+                    candidate = date(today.year + 1, month, day)
+                return candidate.strftime('%Y-%m-%d')
+            except ValueError:
+                pass
+
         # 昨天
         if '昨天' in text or '昨日' in text:
             return (today - timedelta(days=1)).strftime('%Y-%m-%d')
@@ -243,6 +255,7 @@ class TodoParser:
         # 移除日期表达
         date_patterns = [
             r'(?<!\d)\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(?!\d)',
+            r'(?<![\d/])\d{1,2}/\d{1,2}(?![\d/])',
             r'\d{1,2}月\d{1,2}[日号]',
             r'[本这下]+周[一二三四五六日天1-7]',
             r'\d+天[后内]',
