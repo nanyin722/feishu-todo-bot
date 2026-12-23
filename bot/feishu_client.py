@@ -487,7 +487,7 @@ class FeishuClient:
             for index, row in enumerate(sorted_rows, 1)
         )
         if numbers_are_current:
-            return True
+            return self.hide_system_id_column(spreadsheet_token, sheet_id)
         try:
             import requests
             token = self._get_tenant_access_token()
@@ -508,7 +508,7 @@ class FeishuClient:
                     )
                     if response.json().get("code") != 0:
                         return False
-                return True
+                return self.hide_system_id_column(spreadsheet_token, sheet_id)
             numbers_by_row = {row['row_number']: index
                               for index, row in enumerate(sorted_rows, 1)}
             ids_by_row = {row['row_number']: row['task_id'] for row in sorted_rows}
@@ -537,9 +537,32 @@ class FeishuClient:
             if response.json().get("code") != 0:
                 logger.warning("Failed to write sequential IDs in spreadsheet column A")
                 return False
-            return True
+            return self.hide_system_id_column(spreadsheet_token, sheet_id)
         except Exception:
             logger.exception("Failed to refresh per-sheet task IDs")
+            return False
+
+    def hide_system_id_column(self, spreadsheet_token: str, sheet_id: str) -> bool:
+        try:
+            import requests
+            token = self._get_tenant_access_token()
+            if not token:
+                return False
+            response = requests.put(
+                f"https://open.feishu.cn/open-apis/sheets/v2/spreadsheets/{spreadsheet_token}/dimension_range",
+                headers={"Authorization": f"Bearer {token}",
+                         "Content-Type": "application/json; charset=utf-8"},
+                json={"dimension": {"sheetId": sheet_id, "majorDimension": "COLUMNS",
+                                    "startIndex": 8, "endIndex": 8},
+                      "dimensionProperties": {"visible": False}},
+                timeout=15
+            )
+            if response.json().get("code") != 0:
+                logger.warning("Could not hide system task ID column H")
+                return False
+            return True
+        except Exception:
+            logger.exception("Failed to hide system task ID column H")
             return False
 
     def append_todo_row(self, spreadsheet_token: str, sheet_id: str,
@@ -643,7 +666,7 @@ class FeishuClient:
                 logger.warning(f"Todo {todo_id} not found in spreadsheet, skipping column update")
                 return False
 
-            range_str = f"{sheet_id}!{column}{target_row}"
+            range_str = f"{sheet_id}!{column}{target_row}:{column}{target_row}"
             write_resp = requests.put(
                 f"https://open.feishu.cn/open-apis/sheets/v2/spreadsheets"
                 f"/{spreadsheet_token}/values",

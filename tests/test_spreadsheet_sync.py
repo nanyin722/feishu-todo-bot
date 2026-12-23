@@ -175,14 +175,18 @@ class SyncTests(unittest.TestCase):
         self.assertFalse(self.db.get_todo_by_id(third).completed)
 
     def test_missing_deadline_is_inferred_from_content_and_written_back(self):
-        task = self.add('12/28需关闭排期')
+        first = self.add('12/28需关闭排期')
+        second = self.add('周四一起和布置对齐下午')
         self.client.rows['chat'][0]['deadline'] = '未设置'
+        self.client.rows['chat'][1]['deadline'] = '未设置'
         self.sync.sync_chat('chat')
-        todo = self.db.get_todo_by_id(task)
         today = datetime.now().date()
         target_year = today.year if today <= today.replace(month=12, day=28) else today.year + 1
-        self.assertEqual(todo.deadline, f'{target_year}-12-28')
-        self.assertEqual(self.client.rows['chat'][0]['deadline'], todo.deadline)
+        expected_weekday = today + timedelta(days=(4 - today.isoweekday()) % 7)
+        self.assertEqual(self.db.get_todo_by_id(first).deadline, f'{target_year}-12-28')
+        self.assertEqual(self.db.get_todo_by_id(second).deadline, expected_weekday.isoformat())
+        self.assertEqual(self.client.rows['chat'][0]['deadline'], self.db.get_todo_by_id(first).deadline)
+        self.assertEqual(self.client.rows['chat'][1]['deadline'], self.db.get_todo_by_id(second).deadline)
 
     def test_list_stats_and_reusing_table_pull_edits_without_rewrite(self):
         task = self.add('原来的内容')
@@ -515,7 +519,7 @@ class SpreadsheetReadTests(unittest.TestCase):
             self.assertEqual(put.call_args.kwargs['json']['valueRange']['range'], 'sheet!A2401:H2401')
             self.assertTrue(self.client.update_todo_status_row('token', 'sheet', 1, '已完成'))
             self.assertEqual(put.call_args.kwargs['json']['valueRange'],
-                             {'range': 'sheet!F2400', 'values': [['已完成']]})
+                             {'range': 'sheet!F2400:F2400', 'values': [['已完成']]})
 
 
     def test_sheet_display_numbers_are_refreshed_without_changing_task_ids(self):
@@ -526,7 +530,8 @@ class SpreadsheetReadTests(unittest.TestCase):
         with patch.object(self.client, '_get_tenant_access_token', return_value='token'), \
                 patch('requests.put', return_value=self.response({'code': 0})) as put:
             self.assertTrue(self.client.update_spreadsheet_display_numbers('token', 'sheet', rows))
-        calls = [call.kwargs['json']['valueRange'] for call in put.call_args_list]
+        calls = [call.kwargs['json']['valueRange'] for call in put.call_args_list
+                 if 'valueRange' in call.kwargs['json']]
         self.assertEqual(calls[0]['range'], 'sheet!H1:H4')
         self.assertEqual(calls[0]['values'], [['系统任务ID'], [928], [''], [934]])
         self.assertEqual(calls[1]['range'], 'sheet!A1:A4')
@@ -540,9 +545,13 @@ class SpreadsheetReadTests(unittest.TestCase):
             {'task_id': 934, 'row_number': 3, 'display_number': '2.0',
              'system_id_header': '系统任务ID'},
         ]
-        with patch('requests.put') as put:
+        with patch.object(self.client, '_get_tenant_access_token', return_value='token'), \
+                patch('requests.put', return_value=self.response({'code': 0})) as put:
             self.assertTrue(self.client.update_spreadsheet_display_numbers('token', 'sheet', rows))
-        put.assert_not_called()
+        self.assertEqual(put.call_count, 1)
+        self.assertEqual(put.call_args.kwargs['json']['dimension'], {
+            'sheetId': 'sheet', 'majorDimension': 'COLUMNS', 'startIndex': 8, 'endIndex': 8})
+        self.assertEqual(put.call_args.kwargs['json']['dimensionProperties'], {'visible': False})
 
     def test_create_does_not_return_success_if_initial_write_failed(self):
         self.client.folder_token = ''

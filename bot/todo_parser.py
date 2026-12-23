@@ -94,6 +94,14 @@ class NaturalDateParser:
         if '后天' in text:
             return (today + timedelta(days=2)).strftime('%Y-%m-%d')
 
+        # 未限定“本周/下周”的周几按最近的未来日期处理。
+        m = re.search(r'(?<!下)周([一二三四五六日天1-7])', text)
+        if m:
+            target_wd = NaturalDateParser.WEEKDAY_CN.get(m.group(1))
+            if target_wd:
+                delta = (target_wd - today.isoweekday()) % 7
+                return (today + timedelta(days=delta)).strftime('%Y-%m-%d')
+
         # 大后天
         if '大后天' in text:
             return (today + timedelta(days=3)).strftime('%Y-%m-%d')
@@ -257,7 +265,7 @@ class TodoParser:
             r'(?<!\d)\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(?!\d)',
             r'(?<![\d/])\d{1,2}/\d{1,2}(?![\d/])',
             r'\d{1,2}月\d{1,2}[日号]',
-            r'[本这下]+周[一二三四五六日天1-7]',
+            r'(?:[本这下]+)?周[一二三四五六日天1-7]',
             r'\d+天[后内]',
             r'昨天|昨日|今天|今日|明天|明日|后天|大后天|月底',
         ]
