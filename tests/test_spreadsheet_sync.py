@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from bot.feishu_client import FeishuClient
 from bot.message_handler import MessageHandler
 from bot.spreadsheet_sync import SpreadsheetSyncError, SpreadsheetSyncService
+from bot.todo_parser import TodoParser
 from database.db import Database
 from database.models import Todo
 from scheduler.jobs import SchedulerManager
@@ -81,6 +82,9 @@ class FakeFeishuClient:
 
     def update_todo_spreadsheet(self, *args):
         raise AssertionError('关联表格不能被数据库全量覆盖')
+
+    def update_spreadsheet_display_numbers(self, token, sheet_id, rows):
+        return True
 
     def set_status_dropdown(self, *args):
         return True
@@ -373,6 +377,12 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(parse(serial), '2026-03-25')
         self.assertEqual(parse(serial + 0.5), '2026-03-25 12:00')
         self.assertEqual(parse('未设置'), '')
+        for text in ('2026-3-5', '2026/3/5', '2026年3月5日'):
+            self.assertEqual(parse(text), '2026-03-05')
+
+    def test_todo_parser_accepts_unpadded_year_dates(self):
+        for text in ('待办：提交报告 2026-3-5', '待办：提交报告 2026/3/5', '待办：提交报告 2026年3月5日'):
+            self.assertEqual(TodoParser.parse_todo(text), ('提交报告', '2026-03-05'))
 
     def test_disabled_chat_does_not_send_but_keeps_syncing(self):
         self.add(status='已完成')
@@ -483,10 +493,35 @@ class SpreadsheetReadTests(unittest.TestCase):
         with patch.object(self.client, 'read_spreadsheet_todos', return_value=rows), \
                 patch('requests.put', return_value=self.response({'code': 0})) as put:
             self.assertTrue(self.client.append_todo_row('token', 'sheet', Todo(content='新'), 2))
-            self.assertEqual(put.call_args.kwargs['json']['valueRange']['range'], 'sheet!A2401:G2401')
+            self.assertEqual(put.call_args.kwargs['json']['valueRange']['range'], 'sheet!A2401:H2401')
             self.assertTrue(self.client.update_todo_status_row('token', 'sheet', 1, '已完成'))
             self.assertEqual(put.call_args.kwargs['json']['valueRange'],
                              {'range': 'sheet!F2400', 'values': [['已完成']]})
+
+
+    def test_sheet_display_numbers_are_refreshed_without_changing_task_ids(self):
+        rows = [
+            {'task_id': 928, 'row_number': 2, 'display_number': 8, 'display_header': ''},
+            {'task_id': 934, 'row_number': 4, 'display_number': 9, 'display_header': ''},
+        ]
+        with patch.object(self.client, '_get_tenant_access_token', return_value='token'), \
+                patch('requests.put', return_value=self.response({'code': 0})) as put:
+            self.assertTrue(self.client.update_spreadsheet_display_numbers('token', 'sheet', rows))
+        payload = put.call_args.kwargs['json']['valueRange']
+        self.assertEqual(payload['range'], 'sheet!H1:H4')
+        self.assertEqual(payload['values'], [['序号（本表）'], [1], [''], [2]])
+        self.assertEqual([row['task_id'] for row in rows], [928, 934])
+
+    def test_current_sheet_display_numbers_do_not_trigger_write(self):
+        rows = [
+            {'task_id': 928, 'row_number': 2, 'display_number': '1',
+             'display_header': '序号（本表）'},
+            {'task_id': 934, 'row_number': 3, 'display_number': '2.0',
+             'display_header': '序号（本表）'},
+        ]
+        with patch('requests.put') as put:
+            self.assertTrue(self.client.update_spreadsheet_display_numbers('token', 'sheet', rows))
+        put.assert_not_called()
 
     def test_create_does_not_return_success_if_initial_write_failed(self):
         self.client.folder_token = ''

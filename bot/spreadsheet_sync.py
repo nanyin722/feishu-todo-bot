@@ -40,6 +40,16 @@ class SpreadsheetSyncService:
         # 飞书日期单元格可能以序列号返回，文本单元格支持常见年月日格式。
         if re.fullmatch(r'\d{5}(?:\.\d+)?', text):
             return SpreadsheetSyncService.normalize_deadline(float(text))
+        # 飞书单元格可能格式化为不补零的数字日期或中文年月日。
+        match = re.fullmatch(r'(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?', text)
+        if match:
+            try:
+                parsed = datetime(int(match.group(1)), int(match.group(2)), int(match.group(3)),
+                                  int(match.group(4) or 0), int(match.group(5) or 0),
+                                  int(match.group(6) or 0))
+                return parsed.strftime('%Y-%m-%d %H:%M' if match.group(4) else '%Y-%m-%d')
+            except ValueError:
+                pass
         for fmt in ('%Y-%m-%d', '%Y-%m-%d %H:%M', '%Y-%m-%d %H:%M:%S',
                     '%Y/%m/%d', '%Y/%m/%d %H:%M', '%Y/%m/%d %H:%M:%S',
                     '%Y年%m月%d日'):
@@ -118,6 +128,11 @@ class SpreadsheetSyncService:
                     'completed': completed,
                     'deleted': deleted,
                 })
+            if hasattr(self.feishu_client, 'update_spreadsheet_display_numbers'):
+                if not self.feishu_client.update_spreadsheet_display_numbers(
+                        config.spreadsheet_token, config.spreadsheet_sheet_id, rows):
+                    logger.warning('Could not refresh display numbers for chat %s', chat_id)
+
             self.database.apply_spreadsheet_snapshot(chat_id, snapshot, set(known))
 
             # 追加失败的新任务保留在本地并重试，不重写任何现有表格行。

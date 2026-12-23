@@ -44,8 +44,8 @@ class NaturalDateParser:
         """仅解析日期部分，返回 YYYY-MM-DD 或 None"""
         today = date.today()
 
-        # 优先匹配精确格式 YYYY-MM-DD
-        m = re.search(r'(\d{4})-(\d{2})-(\d{2})', text)
+        # 支持常见数字分隔符及中文年月日格式，月份和日期允许不补零。
+        m = re.search(r'(?<!\d)(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?!\d)', text)
         if m:
             try:
                 d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
@@ -242,7 +242,7 @@ class TodoParser:
 
         # 移除日期表达
         date_patterns = [
-            r'\d{4}-\d{2}-\d{2}',
+            r'(?<!\d)\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(?!\d)',
             r'\d{1,2}月\d{1,2}[日号]',
             r'[本这下]+周[一二三四五六日天1-7]',
             r'\d+天[后内]',
